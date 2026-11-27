@@ -61,20 +61,9 @@
 		return new Promise(function (resolve) { setTimeout(resolve, ms); });
 	}
 
-	// Frame packs (pack<Name>.js) already preloaded this page session. Module-scoped
-	// so it PERSISTS across proxsmithRenderCard/proxsmithRenderDeck calls: once a pack
-	// is loaded it stays loaded.
-	//
-	// Why this exists (non-obvious — keep it): autoFrame()'s fork dispatch (see
-	// js/autoFrame.js §IMPORT_FRAME_CONFIG) calls autoElementFrame() in the SAME tick
-	// as it kicks off loadScript() for the frame's pack, so the FIRST use of a given
-	// frame in a session can race the pack not being ready yet. generateDeck()/
-	// generateSingleCard() sidestep this by preloading the pack + a fixed 800ms settle
-	// BEFORE their loop — but they only ever use ONE frame for the whole batch.
-	// proxsmithRenderDeck can mix frames per card, so we must preload per DISTINCT
-	// frame (only for frames in IMPORT_FRAME_CONFIG — exactly what the existing code
-	// preloads; plain upstream frames and BloomburrowBorderlessColored are excluded).
-	var loadedFramePacks = new Set();
+	// Registrazioni dei pack già caricati: handler di versione e catalogo sono
+	// globali nel core, quindi vanno ripristinati anche quando il pack è in cache.
+	var loadedFramePacks = new Map();
 
 	// Bootstrap for a totally fresh headless session (no prior localStorage / UI clicks).
 	//
@@ -104,18 +93,55 @@
 		defaultCardBootstrapped = true;
 	}
 
+	// Which pack script backs a given frame key. Mirrors autoFrame()'s own
+	// mapping (js/autoFrame.js): BorderlessUB reuses the Borderless pack, every
+	// other frame's pack is named after the frame itself.
+	function framePackName(frameKey) {
+		return frameKey === 'BorderlessUB' ? 'Borderless' : frameKey;
+	}
+
+	// Carica e riattiva il pack della carta corrente. Il layout IMPORT viene
+	// atteso da autoElementFrame(); gli altri builder richiedono un load esplicito.
 	async function ensureFramePackLoaded(frameKey) {
 		if (!frameKey) { return; }
-		// Only IMPORT_FRAME_CONFIG frames have a pack that needs preloading here —
-		// mirror exactly what generateDeck()/generateSingleCard() preload.
-		if (!window.IMPORT_FRAME_CONFIG || !window.IMPORT_FRAME_CONFIG[frameKey]) { return; }
-		if (loadedFramePacks.has(frameKey)) { return; }
-		// loadScript() resolves on the script's onload; still do the proven 800ms settle
-		// afterwards, exactly like the existing code (onload doesn't guarantee the pack's
-		// internal registration — e.g. availableFrames — has fully settled).
-		await loadScript('/js/frames/pack' + frameKey + '.js');
-		await sleep(800);
-		loadedFramePacks.add(frameKey);
+		var isImportFrame = !!(window.IMPORT_FRAME_CONFIG && window.IMPORT_FRAME_CONFIG[frameKey]);
+		var isNativeFrame = typeof window.getFrameTypeConfig === 'function'
+			&& !!window.getFrameTypeConfig(frameKey);
+		var isBloomburrow = frameKey === 'BloomburrowBorderlessColored';
+		if (!isImportFrame && !isNativeFrame && !isBloomburrow) { return; }
+		var packName = framePackName(frameKey);
+		var registration = loadedFramePacks.get(packName);
+		var loadBtn = document.querySelector('#loadFrameVersion');
+		if (!registration) {
+			// Il click automatico di loadFramePack() non restituisce la promise del
+			// layout (che può attendere un font). Evitarlo elimina caricamenti tardivi
+			// che sovrascrivono gli offset (#133); il layout viene atteso sotto.
+			var autoLoad = localStorage.getItem('autoLoadFrameVersion');
+			try {
+				localStorage.setItem('autoLoadFrameVersion', 'false');
+				await loadScript('/js/frames/pack' + packName + '.js');
+				await sleep(800);
+				registration = {
+					frames: availableFrames,
+					loadVersion: loadBtn.onclick,
+					disabled: loadBtn.disabled
+				};
+				loadedFramePacks.set(packName, registration);
+			} finally {
+				if (autoLoad === null) {
+					localStorage.removeItem('autoLoadFrameVersion');
+				} else {
+					localStorage.setItem('autoLoadFrameVersion', autoLoad);
+				}
+			}
+		}
+		availableFrames = registration.frames;
+		loadBtn.onclick = registration.loadVersion;
+		loadBtn.disabled = registration.disabled;
+		window.autoFramePack = packName;
+		if (!isImportFrame && typeof loadBtn.onclick === 'function') {
+			await loadBtn.onclick();
+		}
 	}
 
 	// Wait until the just-uploaded art has actually finished the autoFit -> artEdited
@@ -390,6 +416,13 @@
 
 		// 1. Import from Scryfall (exact name). Fetches mana/type/P/T text and applies
 		//    Card Conjurer's own default Scryfall art.
+		// Un frame esplicito viene applicato e atteso al passo 5. Evita che
+		// changeCardIndex rilanci il frame della carta precedente durante l'import
+		// (un builder PW in volo può altrimenti sovrascrivere un override non PW).
+		if (spec.frame) {
+			var importAutoFrameEl = document.querySelector('#autoFrame');
+			if (importAutoFrameEl) { importAutoFrameEl.value = 'false'; }
+		}
 		await importCardForDeck(spec.name);
 
 		// 1b. Set-symbol tri-state (off/auto/code) + collector info (issue #11).
@@ -441,9 +474,20 @@
 		//    bounds either, so art fills the whole canvas unclipped instead of sitting in
 		//    its normal window). EVERY frame proxsmith itself ever renders with
 		//    (M15Nickname, IkoNicknameShort, PromoRegular-1, IkoShort) is in
-		//    IMPORT_FRAME_CONFIG, so this covers the real path completely; a frame NOT in
-		//    that config (hypothetical, not used by proxsmith today) falls back to the
-		//    original autoFrame()+fixed-sleep behavior below.
+		//    IMPORT_FRAME_CONFIG, so this covers the real path completely.
+		//
+		//    A frame NOT in that config (every native AutoFrame frame -- Borderless,
+		//    JapanShowcase, ...) is handled by the second branch below, which applies the
+		//    SAME determinism to autoFrame()'s native path: await the already-async
+		//    autoFrameUnified() directly instead of calling autoFrame() and hoping a fixed
+		//    sleep covers its fire-and-forget internals. Issue #133: with the old
+		//    autoFrame()+sleep(AUTOFRAME_TIMEOUT_MS) fallback, the frame pack's own late
+		//    auto-click of `#loadFrameVersion` re-fitted (re-centered) the art AFTER step
+		//    5b had applied art_offset_x/y/art_zoom, silently discarding the offset --
+		//    see ensureFramePackLoaded()'s comment for the full chain. Only a frame that
+		//    is in NEITHER registry (e.g. BloomburrowBorderlessColored, which autoFrame()
+		//    dispatches through its own special case) still uses the original
+		//    autoFrame()+fixed-sleep path.
 		//
 		//    This also fixes a second, independent bug: the OLD code set the global
 		//    `window.deckImportNickname` then immediately cleared it back to '' on the
@@ -455,7 +499,30 @@
 		if (spec.frame) {
 			await ensureFramePackLoaded(spec.frame);
 			var frameConfig = window.IMPORT_FRAME_CONFIG && window.IMPORT_FRAME_CONFIG[spec.frame];
-			if (frameConfig && typeof window.autoElementFrame === 'function') {
+			if (spec.frame === 'Planeswalker' || spec.frame === 'PlaneswalkerBorderless') {
+				// Import precede il layout PW: il builder applica il frame, divide le
+				// abilità e attende immagini/versione prima degli offset arte (5b).
+				if (typeof window.autoPlaneswalkerFrame !== 'function') {
+					throw new Error('Planeswalker frame builder is unavailable');
+				}
+				var pwFrameEl = document.querySelector('#autoFrame');
+				if (pwFrameEl) { pwFrameEl.value = spec.frame; }
+				var importedIndex = document.querySelector('#import-index');
+				var importedPW = typeof scryfallCard !== 'undefined' && importedIndex
+					? scryfallCard[importedIndex.value] : null;
+				var pwColors = typeof window.detectAutoFrameColors === 'function'
+					? window.detectAutoFrameColors(card) : [];
+				// Il builder cambia pack/layout fuori dal preloader: un override
+				// nativo successivo deve riapplicare il proprio pack, anche se già visto.
+				loadedFramePacks.clear();
+				await window.autoPlaneswalkerFrame(
+					spec.frame, pwColors, card.text.mana.text, card.text.type.text,
+					importedPW && importedPW.power && importedPW.toughness
+						? importedPW.power + '/' + importedPW.toughness : '',
+					importedPW ? importedPW.oracle_text : undefined,
+					importedPW ? (importedPW.loyalty || '') : undefined
+				);
+			} else if (frameConfig && typeof window.autoElementFrame === 'function') {
 				var frameColors = typeof window.detectAutoFrameColors === 'function'
 					? window.detectAutoFrameColors(card)
 					: [];
@@ -464,14 +531,51 @@
 					card.text.mana.text, card.text.type.text, card.text.pt.text,
 					spec.nickname || ''
 				);
-			} else {
-				window.deckImportNickname = spec.nickname || '';
+			} else if (typeof window.getFrameTypeConfig === 'function'
+					&& window.getFrameTypeConfig(spec.frame)
+					&& typeof window.autoFrameUnified === 'function') {
+				// Native AutoFrame frame (js/autoFrame.js's getFrameTypeConfig registry).
+				// Il layout del pack è già stato riapplicato e atteso per questa carta,
+				// anche a cache calda, prima degli offset dello step 5b (#133).
 				var autoFrameEl = document.querySelector('#autoFrame');
 				if (autoFrameEl) { autoFrameEl.value = spec.frame; }
+				var nativeColors = typeof window.detectAutoFrameColors === 'function'
+					? window.detectAutoFrameColors(card)
+					: [];
+				await window.autoFrameUnified(
+					spec.frame, nativeColors,
+					card.text.mana.text, card.text.type.text, card.text.pt.text
+				);
+			} else if (spec.frame === 'BloomburrowBorderlessColored'
+					&& typeof window.autoBloomburrowFrame === 'function') {
+				// autoFrame()'s third dispatch case (js/autoFrame.js): its own special-cased
+				// frame, assembled by a fork-only builder that is already async -- await it
+				// directly for the same reason as the two branches above (issue #133).
+				var bloomFrameEl = document.querySelector('#autoFrame');
+				if (bloomFrameEl) { bloomFrameEl.value = spec.frame; }
+				var bloomColors = typeof window.detectAutoFrameColors === 'function'
+					? window.detectAutoFrameColors(card)
+					: [];
+				await window.autoBloomburrowFrame(
+					bloomColors, card.text.mana.text, card.text.type.text, card.text.pt.text
+				);
+			} else {
+				window.deckImportNickname = spec.nickname || '';
+				var fallbackFrameEl = document.querySelector('#autoFrame');
+				if (fallbackFrameEl) { fallbackFrameEl.value = spec.frame; }
 				autoFrame();
 				window.deckImportNickname = '';
 				await sleep(AUTOFRAME_TIMEOUT_MS);
 			}
+		}
+
+		// Opzione PW: spec.planeswalkerHideBackdrop prevale su
+		// spec.render/manifest.render.planeswalkerHideBackdrop; default false
+		// per evitare che una carta erediti il flag dal render precedente.
+		if (typeof window.setPlaneswalkerHideBackdrop === 'function') {
+			var hideBackdrop = typeof spec.planeswalkerHideBackdrop === 'boolean'
+				? spec.planeswalkerHideBackdrop : !!(render && render.planeswalkerHideBackdrop === true);
+			window.setPlaneswalkerHideBackdrop(hideBackdrop);
 		}
 
 		// 5b. Art offset/zoom (deck default + per-card override, issue #11). Must run
